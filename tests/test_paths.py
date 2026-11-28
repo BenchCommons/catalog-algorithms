@@ -1,0 +1,170 @@
+"""Implementation file paths must stay inside their directory (issue #27)."""
+import argparse
+import contextlib
+import io
+import os
+import subprocess
+import unittest
+from unittest import mock
+
+from tests import test_hello as th
+
+hello = th.hello
+
+
+class ContainedFile(th.TreeCase):
+    def setUp(self):
+        super().setUp()
+        self.base = os.path.join(self.tmp, "impl")
+        os.makedirs(os.path.join(self.base, "sub"))
+        for rel in ("a.c", os.path.join("sub", "b.c")):
+            with open(os.path.join(self.base, rel), "w") as fh:
+                fh.write("x")
+        self.outside = os.path.join(self.tmp, "secret.txt")
+        with open(self.outside, "w") as fh:
+            fh.write("secret")
+
+    def test_valid_names(self):
+        for name in ("a.c", "./a.c", "sub/b.c", "sub//b.c", "sub/./b.c"):
+            with self.subTest(name=name):
+                path, reason = hello.contained_file(self.base, name)
+                self.assertIsNone(reason)
+                self.assertTrue(path.startswith(os.path.realpath(self.base)))
+
+    def test_rejected_names(self):
+        cases = [
+            ("/etc/passwd", "relative"), (self.outside, "relative"), ("\\\\server\\share", "relative"),
+            ("../secret.txt", "'..'"), ("sub/../../secret.txt", "'..'"), ("..", "'..'"),
+            ("", "non-empty"), ("a\0b", "non-empty"), (5, "non-empty"), (None, "non-empty"),
+            (["a.c"], "non-empty"), (".", "outside"), ("sub", "not found"), ("missing.c", "not found"),
+        ]
+        for name, word in cases:
+            with self.subTest(name=name):
+                path, reason = hello.contained_file(self.base, name)
+                self.assertIsNone(path)
+                self.assertIn(word, reason)
+
+    def test_symlink_escaping_the_directory_is_rejected(self):
+        os.symlink(self.outside, os.path.join(self.base, "link.c"))
+        os.symlink(self.tmp, os.path.join(self.base, "dirlink"))
+        for name in ("link.c", "dirlink/secret.txt"):
+            with self.subTest(name=name):
+                path, reason = hello.contained_file(self.base, name)
+                self.assertIsNone(path)
+                self.assertIn("outside", reason)
+
+    def test_symlink_inside_the_directory_is_accepted(self):
+        os.symlink("a.c", os.path.join(self.base, "alias.c"))
+        os.symlink("sub", os.path.join(self.base, "subalias"))
+        for name in ("alias.c", "subalias/b.c"):
+            with self.subTest(name=name):
+                self.assertIsNone(hello.contained_file(self.base, name)[1])
+
+    def test_dangling_symlink_is_rejected(self):
+        os.symlink(os.path.join(self.tmp, "nowhere"), os.path.join(self.base, "dangling.c"))
+        path, reason = hello.contained_file(self.base, "dangling.c")
+        self.assertIsNone(path)
+        self.assertIn(reason, ("not found", "resolves outside the implementation directory"))
+
+
+def read_json(path):
+    with open(path, encoding="utf-8") as fh:
+        return th.json.load(fh)
+
+
+class FilesEntries(th.TreeCase):
+    def tree_with_files(self, files, algorithm="hello-world", **test):
+        th.make_tree(self.tmp, None, {"c/%s" % algorithm: th.meta(run="echo Hello World", group="base", **test)})
+        impl_dir = os.path.join(self.tmp, "languages", "c", algorithm)
+        meta = read_json(os.path.join(impl_dir, "meta.json"))
+        meta["files"] = files
+        th.write_json(os.path.join(impl_dir, "meta.json"), meta)
+        with open(os.path.join(self.tmp, "secret.txt"), "w") as fh:
+            fh.write("secret")
+        return impl_dir
+
+    def run_check(self):
+        with open(hello.README, "w") as fh:
+            fh.write("stale")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = hello.cmd_check(argparse.Namespace())
+        return rc, buf.getvalue()
+
+    def test_check_reports_each_escape_without_a_traceback(self):
+        impl_dir = self.tree_with_files(["prog.txt", "/etc/passwd", "../../../secret.txt", 7])
+        os.symlink(os.path.join(self.tmp, "secret.txt"), os.path.join(impl_dir, "link.txt"))
+        hello_files = read_json(os.path.join(impl_dir, "meta.json"))
+        hello_files["files"].append("link.txt")
+        th.write_json(os.path.join(impl_dir, "meta.json"), hello_files)
+        rc, out = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertIn("files entry '/etc/passwd' must be a relative path", out)
+        self.assertIn("files entry '../../../secret.txt' must not contain '..'", out)
+        self.assertIn("files entry 7 must be a non-empty string", out)
+        self.assertIn("files entry 'link.txt' resolves outside the implementation directory", out)
+
+    def test_check_still_reports_missing_files_as_before(self):
+        self.tree_with_files(["prog.txt", "gone.c"])
+        _, out = self.run_check()
+        self.assertIn("file 'gone.c' not found", out)
+
+    def args(self):
+        return argparse.Namespace(timeout=10)
+
+    def test_run_once_refuses_without_copying_or_creating_a_directory(self):
+        self.tree_with_files(["prog.txt", "../../../secret.txt"])
+        impl = self.impls()["c/hello-world"]
+        with mock.patch.object(hello.shutil, "copy") as copy, \
+                mock.patch.object(hello.tempfile, "mkdtemp") as mkdtemp, \
+                mock.patch.object(hello.subprocess, "run") as run:
+            ok, msg = hello.run_once(impl, impl["test"], self.args())
+        self.assertFalse(ok)
+        self.assertTrue(msg.startswith(hello.INVALID), msg)
+        copy.assert_not_called()
+        mkdtemp.assert_not_called()
+        run.assert_not_called()
+
+    def test_outside_file_never_reaches_the_test_directory(self):
+        impl_dir = self.tree_with_files(["prog.txt"])
+        os.symlink(os.path.join(self.tmp, "secret.txt"), os.path.join(impl_dir, "link.txt"))
+        meta = read_json(os.path.join(impl_dir, "meta.json"))
+        meta["files"].append("link.txt")
+        meta["test"]["run"] = "ls; cat link.txt"
+        th.write_json(os.path.join(impl_dir, "meta.json"), meta)
+        impl = self.impls()["c/hello-world"]
+        ok, msg = hello.run_once(impl, impl["test"], self.args())
+        self.assertFalse(ok)
+        self.assertNotIn("secret", msg)
+
+    def test_valid_nested_entry_is_still_copied(self):
+        impl_dir = self.tree_with_files(["prog.txt"])
+        meta = read_json(os.path.join(impl_dir, "meta.json"))
+        meta["test"]["run"] = "cat prog.txt; echo Hello World"
+        th.write_json(os.path.join(impl_dir, "meta.json"), meta)
+        impl = self.impls()["c/hello-world"]
+        ok, msg = hello.run_once(impl, impl["test"], self.args())
+        self.assertTrue(ok, msg)
+
+    def test_invalid_metadata_is_not_retried(self):
+        self.tree_with_files(["../../../secret.txt"])
+        with mock.patch.object(hello, "run_once", wraps=hello.run_once) as m, \
+                mock.patch.object(hello.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()):
+            rc = hello.cmd_test(argparse.Namespace(
+                changed_since=None, group=None, lang=None, algorithm=None, shard=None, strict=True,
+                retries=2, timeout=10))
+        self.assertEqual((rc, m.call_count), (1, 1))
+        sleep.assert_not_called()
+
+
+class RealCatalog(unittest.TestCase):
+    def test_every_existing_implementation_file_is_contained(self):
+        impls = hello.load_implementations()
+        self.assertGreater(len(impls), 400)
+        bad = [(i["id"], f, hello.contained_file(i["dir"], f)[1]) for i in impls for f in i["files"]
+               if hello.contained_file(i["dir"], f)[1]]
+        self.assertEqual(bad, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
