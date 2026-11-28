@@ -73,22 +73,34 @@ class FannkuchLimits(unittest.TestCase):
                 self.assertEqual(r.returncode, 2)
                 self.assertEqual(r.stdout, b"")
 
-    def test_empty_argv_is_rejected_without_a_null_program_name(self):
-        # execve may start a program with argc == 0 and argv[0] == NULL; printing it with %s is undefined.
-        launcher_src = os.path.join(self.tmp, "launch.c")
-        with open(launcher_src, "w") as fh:
-            fh.write("#include <unistd.h>\nint main(int c, char **v) { (void)c; char *e[] = {NULL};"
-                     " execv(v[1], e); return 127; }\n")
-        launcher = os.path.join(self.tmp, "launch")
-        built = subprocess.run([CC, "-o", launcher, launcher_src], capture_output=True)
+    def launcher(self):
+        src = os.path.join(self.tmp, "launch.c")
+        with open(src, "w") as fh:
+            fh.write("#include <string.h>\n#include <unistd.h>\n"
+                     "int main(int c, char **v) {\n"
+                     "  (void)c;\n"
+                     "  char *none[] = {NULL};\n"
+                     "  char *blank[] = {(char *)\"\", NULL};\n"
+                     "  execv(v[2], strcmp(v[1], \"null\") == 0 ? none : blank);\n"
+                     "  return 127;\n}\n")
+        exe = os.path.join(self.tmp, "launch")
+        built = subprocess.run([CC, "-o", exe, src], capture_output=True)
         if built.returncode:
             self.skipTest("cannot build the launcher")
-        r = run(launcher, self.binary, timeout=5)
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertEqual(r.stdout, b"")
-        self.assertTrue(r.stderr.startswith(b"usage: fannkuchredux N"), r.stderr)
-        self.assertNotIn(b"(null)", r.stderr)
-        self.assertNotIn(b"Sanitizer", r.stderr)
+        return exe
+
+    def test_missing_or_empty_program_name_is_not_printed(self):
+        # execve can start a program with argv == {NULL} (Linux 5.18+ rewrites it to {""}) or with an
+        # explicit empty argv[0]. Printing a NULL with %s is undefined and an empty name is useless.
+        exe = self.launcher()
+        for mode in ("null", "empty"):
+            with self.subTest(argv=mode):
+                r = run(exe, mode, self.binary, timeout=5)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(r.stdout, b"")
+                self.assertTrue(r.stderr.startswith(b"usage: fannkuchredux N"), r.stderr)
+                self.assertNotIn(b"(null)", r.stderr)
+                self.assertNotIn(b"Sanitizer", r.stderr)
 
     def test_small_boundaries(self):
         self.assertEqual(run(self.binary, "1").stdout, b"0\nPfannkuchen(1) = 0\n")

@@ -22,8 +22,9 @@ static int parse_n(const char *s) {
 int main(int argc, char **argv) {
   int n = argc == 2 ? parse_n(argv[1]) : -1;
   if (n < 0) {
-    /* argv may be empty (argc == 0, argv[0] == NULL) when started through execve */
-    const char *prog = argc > 0 && argv[0] != NULL ? argv[0] : "fannkuchredux";
+    /* execve may start a program with argc == 0 (argv[0] == NULL), and Linux 5.18+ turns that into
+     * argc == 1 with argv[0] == "". Either way there is no usable program name. */
+    const char *prog = argc > 0 && argv[0] != NULL && argv[0][0] != '\0' ? argv[0] : "fannkuchredux";
     fprintf(stderr, "usage: %s N, where N is an integer from 1 to %d\n", prog, MAX_N);
     return 2;
   }
