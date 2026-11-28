@@ -13,3 +13,4 @@
 | [009 — Arrumação pós-mudança](009-post-move/spec.md) | concluída | 003 |
 | [010 — Conjunto de algoritmos e E/S canônica](010-algorithm-set/spec.md) | proposta | — |
 | [011 — Layout por linguagem](011-lang-layout/spec.md) | concluída | 010 |
+| [015 — Catálogo científico problem-first](015-scientific-catalog/spec.md) | proposta | 010, 011; 012 e 014 (PR #16) |
