@@ -92,6 +92,27 @@ def usable_definition(algo):
     return isinstance(entry, dict) and bool(SHA_RE.match(str(entry.get("sha256", ""))))
 
 
+def contained_file(base, name):
+    """Resolve `name` (an entry of meta.json "files") inside the implementation directory `base`.
+
+    Returns (path, None) or (None, reason). Rejects non-strings, empty names, NUL bytes, absolute paths,
+    `..` components and symlinks whose target is outside `base`. The path must be a regular file.
+    """
+    if not isinstance(name, str) or not name or "\0" in name:
+        return None, "must be a non-empty string without NUL"
+    if os.path.isabs(name) or name.startswith(("/", "\\")):
+        return None, "must be a relative path"
+    if ".." in name.replace("\\", "/").split("/"):
+        return None, "must not contain '..'"
+    root = os.path.realpath(base)
+    path = os.path.realpath(os.path.join(root, name))
+    if os.path.commonpath([root, path]) != root or path == root:
+        return None, "resolves outside the implementation directory"
+    if not os.path.isfile(path):
+        return None, "not found"
+    return path, None
+
+
 def load_implementations():
     """One entry per languages/<lang>/<algorithm>/, merging language.json with the algorithm's meta.json."""
     impls = []
@@ -398,10 +419,13 @@ def cmd_check(_args):
         if "files" not in l:
             errors.append("%s: missing 'files'" % where)
         for f in l.get("files", []):
-            if not os.path.isfile(os.path.join(l["dir"], f)):
+            _, reason = contained_file(l["dir"], f)
+            if reason == "not found":
                 errors.append("%s: file '%s' not found" % (where, f))
+            elif reason:
+                errors.append("%s: files entry %r %s" % (where, f, reason))
         present = set(os.listdir(l["dir"])) - {"meta.json"}
-        extra = present - set(l.get("files", []))
+        extra = present - {f for f in l.get("files", []) if isinstance(f, str)}
         if extra:
             errors.append("%s: files not listed in meta.json: %s" % (where, sorted(extra)))
         test = l.get("test")
@@ -581,6 +605,7 @@ def verify_algorithm(algo, returncode, stdout, stderr):
         stdout[:500].decode("utf-8", "replace"), (stderr or b"")[-1000:].decode("utf-8", "replace"))
 
 
+INVALID = "invalid implementation: "  # metadata the test refuses to run; retrying cannot help
 INFRA = "infrastructure: "  # prefix of a failure that says nothing about the program's correctness
 INFRA_MARKERS = ("toomanyrequests", "unable to find image", "pull access denied", "error pulling image",
                  "error response from daemon", "cannot connect to the docker daemon", "tls handshake timeout",
@@ -601,14 +626,20 @@ def run_once(l, test, args):
             l["id"], l["algorithm"])
     if algo:
         algo = dict(algo, id=l["algorithm"])  # the file name is the id; a wrong or missing "id" is `check`'s to report
+    sources = []
+    for f in l["files"]:  # defense in depth: `check` rejects these too, but `test` can run without it
+        path, reason = contained_file(l["dir"], f)
+        if reason:
+            return False, "%sfiles entry %r of %s %s" % (INVALID, f, l["id"], reason)
+        sources.append(path)
     tmp = tempfile.mkdtemp(prefix="hello-%s-%s-" % (l["slug"], l["algorithm"]))
     env = dict(os.environ, HELLO_ROOT=ROOT)
     if algo:
         # Same variable names as the catalog contract (tools-benchmark spec 010, runner environment).
         env.update(BENCH_ALGORITHM=algo["id"], BENCH_N=str(algo["check"]))
     try:
-        for f in l["files"]:
-            shutil.copy(os.path.join(l["dir"], f), tmp)
+        for path in sources:
+            shutil.copy(path, tmp)
         if test["group"] == "docker":
             # Containers may run as a non-root user: make the work dir readable and writable.
             os.chmod(tmp, 0o777)
@@ -659,6 +690,8 @@ def retryable(l, out):
     Algorithms: only docker/registry failures and timeouts. Other languages (Hello World): transient
     download failures are common, so everything except a timeout.
     """
+    if out.startswith(INVALID):
+        return False
     timeout = out.startswith("timeout after")
     if l["algorithm"] != BASELINE:
         return timeout or out.startswith(INFRA)
