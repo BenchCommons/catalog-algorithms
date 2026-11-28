@@ -92,6 +92,15 @@ def usable_definition(algo):
     return isinstance(entry, dict) and bool(SHA_RE.match(str(entry.get("sha256", ""))))
 
 
+def is_inside(root, path):
+    """True when the real path `path` is `root` or below it. Never raises: on Windows commonpath raises
+    ValueError for paths on different drives (for example a junction to another drive), which is outside."""
+    try:
+        return os.path.commonpath([root, path]) == root
+    except ValueError:
+        return False
+
+
 def contained_file(base, name):
     """Resolve `name` (an entry of meta.json "files") inside the implementation directory `base`.
 
@@ -106,37 +115,54 @@ def contained_file(base, name):
         return None, "must not contain '..'"
     root = os.path.realpath(base)
     path = os.path.realpath(os.path.join(root, name))
-    if os.path.commonpath([root, path]) != root or path == root:
+    if path == root or not is_inside(root, path):
         return None, "resolves outside the implementation directory"
     if not os.path.isfile(path):
         return None, "not found"
     return path, None
 
 
-def implementation_dir_problem(l):
-    """Why the implementation directory is not safe to read from, or None.
-
-    languages/<lang>/<key> may not be (or sit below) a symlink that leaves languages/.
-    """
+def dir_problem(path):
+    """Why a directory under languages/ is not safe to read from, or None: it may not be (or sit below) a
+    symlink or junction that leaves languages/."""
     root = os.path.realpath(LANG_DIR)
-    path = os.path.realpath(l["dir"])
-    if path == root or os.path.commonpath([root, path]) != root:
+    real = os.path.realpath(path)
+    if real == root or not is_inside(root, real):
         return "resolves outside languages/"
     return None
+
+
+def implementation_dir_problem(l):
+    """Why the implementation directory is not safe to read from, or None (see dir_problem)."""
+    return dir_problem(l["dir"])
+
+
+# Directories that load_implementations() refused to read, as "languages/<path>: <reason>" messages.
+UNSAFE_DIRS = []
 
 
 def load_implementations():
     """One entry per languages/<lang>/<algorithm>/, merging language.json with the algorithm's meta.json."""
     impls = []
+    del UNSAFE_DIRS[:]
     for slug in sorted(os.listdir(LANG_DIR)):
         path = os.path.join(LANG_DIR, slug)
         if not os.path.isdir(path):
+            continue
+        # Check containment before opening anything: metadata outside languages/ is never read.
+        problem = dir_problem(path)
+        if problem:
+            UNSAFE_DIRS.append("languages/%s: language directory %s" % (slug, problem))
             continue
         with open(os.path.join(path, LANGUAGE_FILE), encoding="utf-8") as fh:
             language = json.load(fh)
         for algorithm in sorted(os.listdir(path)):
             adir = os.path.join(path, algorithm)
             if not os.path.isdir(adir):
+                continue
+            problem = dir_problem(adir)
+            if problem:
+                UNSAFE_DIRS.append("languages/%s/%s: implementation directory %s" % (slug, algorithm, problem))
                 continue
             with open(os.path.join(adir, "meta.json"), encoding="utf-8") as fh:
                 meta = json.load(fh)
@@ -387,12 +413,13 @@ def cmd_readme(_args):
 
 def cmd_check(_args):
     errors = []
-    langs = load_languages()
     impls = load_implementations()
+    langs = [i for i in impls if i["algorithm"] == BASELINE]
+    errors.extend(UNSAFE_DIRS)
     ALGO_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
     for slug in sorted(os.listdir(LANG_DIR)):
         path = os.path.join(LANG_DIR, slug)
-        if not os.path.isdir(path):
+        if not os.path.isdir(path) or dir_problem(path):
             continue
         entries = set(os.listdir(path))
         if LANGUAGE_FILE not in entries:
@@ -721,6 +748,7 @@ def retryable(l, out):
 
 def cmd_test(args):
     langs = [l for l in load_implementations() if l.get("test")]
+    unsafe = list(UNSAFE_DIRS)
     if args.changed_since:
         scope = changed_scope(args.changed_since)
         if scope is not None:
@@ -737,6 +765,10 @@ def cmd_test(args):
         index, total = (int(n) for n in args.shard.split("/"))
         langs = [l for i, l in enumerate(langs) if i % total == index - 1]
     passed, failed, skipped, retried = [], [], [], []
+    for message in unsafe:  # never run, and never silently skipped: `check` reports the same error
+        where = message.split(":", 1)[0]
+        failed.append(({"id": where[len("languages/"):]}, message))
+        print("FAIL %s" % message, flush=True)
     for l in langs:
         test = l["test"]
         if test["group"] == "docker":

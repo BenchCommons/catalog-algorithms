@@ -173,35 +173,83 @@ class FilesEntries(th.TreeCase):
         ok, msg = hello.run_once(impl, impl["test"], self.args())
         self.assertTrue(ok, msg)
 
-    def test_symlinked_implementation_directory_is_rejected_by_check_and_run_once(self):
+    def outside_tree(self, with_language=True):
+        """An implementation (and optionally a language) outside languages/, whose metadata must never be
+        read: language.json and meta.json are traps that make any read visible."""
         elsewhere = os.path.join(self.tmp, "elsewhere")
-        os.makedirs(elsewhere)
-        with open(os.path.join(elsewhere, "prog.txt"), "w") as fh:
+        os.makedirs(os.path.join(elsewhere, "hello-world"))
+        with open(os.path.join(elsewhere, "hello-world", "prog.txt"), "w") as fh:
             fh.write("outside")
-        th.write_json(os.path.join(elsewhere, "meta.json"),
+        th.write_json(os.path.join(elsewhere, "hello-world", "meta.json"),
                       {"files": ["prog.txt"], "test": {"group": "base", "run": "echo Hello World"}})
+        if with_language:
+            th.write_json(os.path.join(elsewhere, "language.json"), {"name": "Outside", "section": "general"})
+        # one ordinary language next to it, so the rest of `check` has a catalog to look at
+        th.make_tree(self.tmp, None, {"d/hello-world": th.meta(run="echo Hello World", group="base")})
+        return elsewhere
+
+    def reads(self):
+        """Paths opened while the block runs."""
+        opened = []
+        real_open = open
+
+        def spy(file, *a, **k):
+            opened.append(os.path.realpath(file) if isinstance(file, str) else file)
+            return real_open(file, *a, **k)
+        return opened, mock.patch("builtins.open", spy)
+
+    def test_symlinked_implementation_directory_is_never_read(self):
+        elsewhere = self.outside_tree(with_language=False)
         lang = os.path.join(self.tmp, "languages", "c")
-        os.makedirs(lang)
+        os.makedirs(lang, exist_ok=True)
         th.write_json(os.path.join(lang, "language.json"), {"name": "C", "section": "general"})
-        os.symlink(elsewhere, os.path.join(lang, "hello-world"))
-        impl = self.impls()["c/hello-world"]
-        ok, msg = hello.run_once(impl, impl["test"], self.args())
-        self.assertFalse(ok)
-        self.assertTrue(msg.startswith(hello.INVALID), msg)
-        self.assertIn("resolves outside languages/", msg)
+        os.symlink(os.path.join(elsewhere, "hello-world"), os.path.join(lang, "hello-world"))
+        opened, spy = self.reads()
+        with spy:
+            impls = self.impls()
+        self.assertNotIn("c/hello-world", impls)
+        self.assertFalse([p for p in opened if isinstance(p, str) and p.startswith(os.path.realpath(elsewhere))])
+        self.assertEqual(hello.UNSAFE_DIRS,
+                         ["languages/c/hello-world: implementation directory resolves outside languages/"])
         rc, out = self.run_check()
         self.assertEqual(rc, 1)
         self.assertIn("languages/c/hello-world: implementation directory resolves outside languages/", out)
 
-    def test_symlinked_language_directory_is_rejected(self):
-        elsewhere = os.path.join(self.tmp, "elsewhere")
-        os.makedirs(os.path.join(elsewhere, "hello-world"))
-        th.write_json(os.path.join(elsewhere, "language.json"), {"name": "C", "section": "general"})
-        th.write_json(os.path.join(elsewhere, "hello-world", "meta.json"), {"files": []})
-        os.makedirs(os.path.join(self.tmp, "languages"))
+    def test_symlinked_language_directory_is_never_read(self):
+        elsewhere = self.outside_tree()
         os.symlink(elsewhere, os.path.join(self.tmp, "languages", "c"))
-        impl = self.impls()["c/hello-world"]
-        self.assertEqual(hello.implementation_dir_problem(impl), "resolves outside languages/")
+        opened, spy = self.reads()
+        with spy:
+            impls = self.impls()
+        self.assertEqual(list(impls), ["d/hello-world"])
+        self.assertFalse([p for p in opened if isinstance(p, str) and p.startswith(os.path.realpath(elsewhere))])
+        rc, out = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertIn("languages/c: language directory resolves outside languages/", out)
+        self.assertNotIn("Outside", out)
+
+    def test_cmd_test_fails_for_an_unsafe_directory_and_runs_nothing_from_it(self):
+        elsewhere = self.outside_tree()
+        os.symlink(elsewhere, os.path.join(self.tmp, "languages", "c"))
+        with mock.patch.object(hello, "run_once", return_value=(True, "ok")) as run_once, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = hello.cmd_test(argparse.Namespace(
+                changed_since=None, group=None, lang=None, algorithm=None, shard=None, strict=True,
+                retries=0, timeout=10))
+        self.assertEqual(rc, 1)
+        self.assertEqual([c.args[0]["id"] for c in run_once.call_args_list], ["d/hello-world"])
+        self.assertIn("FAIL languages/c: language directory resolves outside languages/", out.getvalue())
+
+    def test_run_once_rejects_an_implementation_dir_outside_languages(self):
+        elsewhere = self.outside_tree()
+        impl = {"slug": "c", "algorithm": "hello-world", "id": "c/hello-world",
+                "dir": os.path.join(elsewhere, "hello-world"), "files": ["prog.txt"],
+                "test": {"group": "base", "run": "echo Hello World"}}
+        with mock.patch.object(hello.subprocess, "run") as run:
+            ok, msg = hello.run_once(impl, impl["test"], self.args())
+        self.assertFalse(ok)
+        self.assertIn("resolves outside languages/", msg)
+        run.assert_not_called()
 
     def test_invalid_metadata_is_not_retried(self):
         self.tree_with_files(["../../../secret.txt"])
@@ -212,6 +260,24 @@ class FilesEntries(th.TreeCase):
                 retries=2, timeout=10))
         self.assertEqual((rc, m.call_count), (1, 1))
         sleep.assert_not_called()
+
+
+class OtherDrive(unittest.TestCase):
+    """os.path.commonpath raises ValueError on Windows for paths on different drives (for example a
+    junction from C:\\repo\\languages\\x to D:\\other). That must count as outside, not crash."""
+
+    def test_is_inside_treats_other_drive_as_outside(self):
+        import ntpath
+        with mock.patch.object(hello.os.path, "commonpath", ntpath.commonpath):
+            self.assertFalse(hello.is_inside("C:\\repo\\languages", "D:\\other\\impl"))
+            self.assertTrue(hello.is_inside("C:\\repo\\languages", "C:\\repo\\languages\\c"))
+            self.assertFalse(hello.is_inside("C:\\repo\\languages", "C:\\repo\\other"))
+
+    def test_contained_file_and_dir_problem_do_not_raise(self):
+        with mock.patch.object(hello.os.path, "commonpath", side_effect=ValueError("different drives")):
+            self.assertEqual(hello.contained_file(th.REPO, "README.md"),
+                             (None, "resolves outside the implementation directory"))
+            self.assertEqual(hello.dir_problem(os.path.join(hello.LANG_DIR, "c")), "resolves outside languages/")
 
 
 class RealCatalog(unittest.TestCase):
