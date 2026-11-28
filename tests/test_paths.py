@@ -36,6 +36,7 @@ class ContainedFile(th.TreeCase):
             ("/etc/passwd", "relative"), (self.outside, "relative"), ("\\\\server\\share", "relative"),
             ("../secret.txt", "'..'"), ("sub/../../secret.txt", "'..'"), ("..", "'..'"),
             ("", "non-empty"), ("a\0b", "non-empty"), (5, "non-empty"), (None, "non-empty"),
+            ("\ud800.c", "valid Unicode"), ("sub/\udfff", "valid Unicode"),
             (["a.c"], "non-empty"), (".", "outside"), ("sub", "not found"), ("missing.c", "not found"),
         ]
         for name, word in cases:
@@ -239,6 +240,85 @@ class FilesEntries(th.TreeCase):
         self.assertEqual(rc, 1)
         self.assertEqual([c.args[0]["id"] for c in run_once.call_args_list], ["d/hello-world"])
         self.assertIn("FAIL languages/c: language directory resolves outside languages/", out.getvalue())
+
+    def secret_metadata(self):
+        secret = os.path.join(self.tmp, "secret.json")
+        th.write_json(secret, {"name": "LEAKED-SECRET", "section": "general", "files": ["prog.txt"],
+                               "test": {"group": "base", "run": "echo Hello World"}})
+        return secret
+
+    def test_symlinked_language_json_outside_is_never_read(self):
+        th.make_tree(self.tmp, None, {"d/hello-world": th.meta(run="echo Hello World", group="base"),
+                                      "c/hello-world": th.meta(run="echo Hello World", group="base")})
+        secret = self.secret_metadata()
+        lang_file = os.path.join(self.tmp, "languages", "c", "language.json")
+        os.remove(lang_file)
+        os.symlink(secret, lang_file)
+        opened, spy = self.reads()
+        with spy:
+            impls = self.impls()
+        self.assertEqual(list(impls), ["d/hello-world"])
+        self.assertNotIn(os.path.realpath(secret), opened)
+        self.assertEqual(hello.UNSAFE_DIRS, ["languages/c/language.json: resolves outside its directory"])
+        rc, out = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertIn("languages/c/language.json: resolves outside its directory", out)
+        self.assertNotIn("LEAKED-SECRET", out)
+
+    def test_symlinked_meta_json_outside_is_never_read(self):
+        th.make_tree(self.tmp, None, {"c/hello-world": th.meta(run="echo Hello World", group="base"),
+                                      "c/other": th.meta(run="echo Hello World", group="base")})
+        secret = self.secret_metadata()
+        meta_file = os.path.join(self.tmp, "languages", "c", "other", "meta.json")
+        os.remove(meta_file)
+        os.symlink(secret, meta_file)
+        opened, spy = self.reads()
+        with spy:
+            impls = self.impls()
+        self.assertEqual(list(impls), ["c/hello-world"])
+        self.assertNotIn(os.path.realpath(secret), opened)
+        self.assertEqual(hello.UNSAFE_DIRS, ["languages/c/other/meta.json: resolves outside its directory"])
+        with th.mock.patch.object(hello, "run_once", return_value=(True, "ok")) as run_once, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = hello.cmd_test(argparse.Namespace(
+                changed_since=None, group=None, lang=None, algorithm=None, shard=None, strict=True,
+                retries=0, timeout=10))
+        self.assertEqual(rc, 1)
+        self.assertEqual([c.args[0]["id"] for c in run_once.call_args_list], ["c/hello-world"])
+        self.assertIn("FAIL languages/c/other/meta.json: resolves outside its directory", out.getvalue())
+
+    def test_metadata_symlink_inside_its_directory_is_still_read(self):
+        th.make_tree(self.tmp, None, {"c/hello-world": th.meta(run="echo Hello World", group="base")})
+        impl_dir = os.path.join(self.tmp, "languages", "c", "hello-world")
+        os.rename(os.path.join(impl_dir, "meta.json"), os.path.join(impl_dir, "real-meta.json"))
+        os.symlink("real-meta.json", os.path.join(impl_dir, "meta.json"))
+        self.assertIn("c/hello-world", self.impls())
+        self.assertEqual(hello.UNSAFE_DIRS, [])
+
+    def test_metadata_symlink_to_a_sibling_directory_is_rejected(self):
+        # inside languages/ but outside the file's own directory: still another implementation's data
+        th.make_tree(self.tmp, None, {"c/hello-world": th.meta(run="echo Hello World", group="base"),
+                                      "d/hello-world": th.meta(run="echo Hello World", group="base")})
+        meta_file = os.path.join(self.tmp, "languages", "d", "hello-world", "meta.json")
+        os.remove(meta_file)
+        os.symlink(os.path.join(self.tmp, "languages", "c", "hello-world", "meta.json"), meta_file)
+        self.assertEqual(list(self.impls()), ["c/hello-world"])
+        self.assertEqual(hello.UNSAFE_DIRS, ["languages/d/hello-world/meta.json: resolves outside its directory"])
+
+    def test_lone_surrogate_file_entry_is_a_normal_error(self):
+        impl_dir = self.tree_with_files(["prog.txt"])
+        with open(os.path.join(impl_dir, "meta.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"files": ["prog.txt", "\\ud800.c", "\\udcff.c"], '
+                     '"test": {"group": "base", "run": "echo Hello World"}}')
+        rc, out = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertIn("files entry '\\ud800.c' must be valid Unicode text", out)
+        self.assertIn("files entry '\\udcff.c' must be valid Unicode text", out)
+        impl = self.impls()["c/hello-world"]
+        ok, msg = hello.run_once(impl, impl["test"], self.args())
+        self.assertFalse(ok)
+        self.assertTrue(msg.startswith(hello.INVALID), msg)
+        self.assertIn("valid Unicode", msg)
 
     def test_run_once_rejects_an_implementation_dir_outside_languages(self):
         elsewhere = self.outside_tree()

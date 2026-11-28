@@ -109,6 +109,10 @@ def contained_file(base, name):
     """
     if not isinstance(name, str) or not name or "\0" in name:
         return None, "must be a non-empty string without NUL"
+    try:
+        name.encode("utf-8")  # JSON allows lone surrogates such as "\ud800"; no file system path can hold one
+    except UnicodeEncodeError:
+        return None, "must be valid Unicode text (no lone surrogates)"
     if os.path.isabs(name) or name.startswith(("/", "\\")):
         return None, "must be a relative path"
     if ".." in name.replace("\\", "/").split("/"):
@@ -132,12 +136,24 @@ def dir_problem(path):
     return None
 
 
+def metadata_file_problem(directory, filename):
+    """Why <directory>/<filename> (language.json or meta.json) must not be opened, or None.
+
+    The file may be a symlink only to a file inside its own directory; anything else would make the loader
+    read metadata from outside the catalog."""
+    root = os.path.realpath(directory)
+    real = os.path.realpath(os.path.join(directory, filename))
+    if real == root or not is_inside(root, real):
+        return "resolves outside its directory"
+    return None
+
+
 def implementation_dir_problem(l):
     """Why the implementation directory is not safe to read from, or None (see dir_problem)."""
     return dir_problem(l["dir"])
 
 
-# Directories that load_implementations() refused to read, as "languages/<path>: <reason>" messages.
+# Directories and metadata files that load_implementations() refused to read, as "languages/<path>: <reason>".
 UNSAFE_DIRS = []
 
 
@@ -154,6 +170,10 @@ def load_implementations():
         if problem:
             UNSAFE_DIRS.append("languages/%s: language directory %s" % (slug, problem))
             continue
+        problem = metadata_file_problem(path, LANGUAGE_FILE)
+        if problem:
+            UNSAFE_DIRS.append("languages/%s/%s: %s" % (slug, LANGUAGE_FILE, problem))
+            continue
         with open(os.path.join(path, LANGUAGE_FILE), encoding="utf-8") as fh:
             language = json.load(fh)
         for algorithm in sorted(os.listdir(path)):
@@ -163,6 +183,10 @@ def load_implementations():
             problem = dir_problem(adir)
             if problem:
                 UNSAFE_DIRS.append("languages/%s/%s: implementation directory %s" % (slug, algorithm, problem))
+                continue
+            problem = metadata_file_problem(adir, "meta.json")
+            if problem:
+                UNSAFE_DIRS.append("languages/%s/%s/meta.json: %s" % (slug, algorithm, problem))
                 continue
             with open(os.path.join(adir, "meta.json"), encoding="utf-8") as fh:
                 meta = json.load(fh)
