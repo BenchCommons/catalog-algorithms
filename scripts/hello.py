@@ -92,18 +92,101 @@ def usable_definition(algo):
     return isinstance(entry, dict) and bool(SHA_RE.match(str(entry.get("sha256", ""))))
 
 
+def is_inside(root, path):
+    """True when the real path `path` is `root` or below it. Never raises: on Windows commonpath raises
+    ValueError for paths on different drives (for example a junction to another drive), which is outside."""
+    try:
+        return os.path.commonpath([root, path]) == root
+    except ValueError:
+        return False
+
+
+def contained_file(base, name):
+    """Resolve `name` (an entry of meta.json "files") inside the implementation directory `base`.
+
+    Returns (path, None) or (None, reason). Rejects non-strings, empty names, NUL bytes, absolute paths,
+    `..` components and symlinks whose target is outside `base`. The path must be a regular file.
+    """
+    if not isinstance(name, str) or not name or "\0" in name:
+        return None, "must be a non-empty string without NUL"
+    try:
+        name.encode("utf-8")  # JSON allows lone surrogates such as "\ud800"; no file system path can hold one
+    except UnicodeEncodeError:
+        return None, "must be valid Unicode text (no lone surrogates)"
+    if os.path.isabs(name) or name.startswith(("/", "\\")):
+        return None, "must be a relative path"
+    if ".." in name.replace("\\", "/").split("/"):
+        return None, "must not contain '..'"
+    root = os.path.realpath(base)
+    path = os.path.realpath(os.path.join(root, name))
+    if path == root or not is_inside(root, path):
+        return None, "resolves outside the implementation directory"
+    if not os.path.isfile(path):
+        return None, "not found"
+    return path, None
+
+
+def dir_problem(path):
+    """Why a directory under languages/ is not safe to read from, or None: it may not be (or sit below) a
+    symlink or junction that leaves languages/."""
+    root = os.path.realpath(LANG_DIR)
+    real = os.path.realpath(path)
+    if real == root or not is_inside(root, real):
+        return "resolves outside languages/"
+    return None
+
+
+def metadata_file_problem(directory, filename):
+    """Why <directory>/<filename> (language.json or meta.json) must not be opened, or None.
+
+    The file may be a symlink only to a file inside its own directory; anything else would make the loader
+    read metadata from outside the catalog."""
+    root = os.path.realpath(directory)
+    real = os.path.realpath(os.path.join(directory, filename))
+    if real == root or not is_inside(root, real):
+        return "resolves outside its directory"
+    return None
+
+
+def implementation_dir_problem(l):
+    """Why the implementation directory is not safe to read from, or None (see dir_problem)."""
+    return dir_problem(l["dir"])
+
+
+# Directories and metadata files that load_implementations() refused to read, as "languages/<path>: <reason>".
+UNSAFE_DIRS = []
+
+
 def load_implementations():
     """One entry per languages/<lang>/<algorithm>/, merging language.json with the algorithm's meta.json."""
     impls = []
+    del UNSAFE_DIRS[:]
     for slug in sorted(os.listdir(LANG_DIR)):
         path = os.path.join(LANG_DIR, slug)
         if not os.path.isdir(path):
+            continue
+        # Check containment before opening anything: metadata outside languages/ is never read.
+        problem = dir_problem(path)
+        if problem:
+            UNSAFE_DIRS.append("languages/%s: language directory %s" % (slug, problem))
+            continue
+        problem = metadata_file_problem(path, LANGUAGE_FILE)
+        if problem:
+            UNSAFE_DIRS.append("languages/%s/%s: %s" % (slug, LANGUAGE_FILE, problem))
             continue
         with open(os.path.join(path, LANGUAGE_FILE), encoding="utf-8") as fh:
             language = json.load(fh)
         for algorithm in sorted(os.listdir(path)):
             adir = os.path.join(path, algorithm)
             if not os.path.isdir(adir):
+                continue
+            problem = dir_problem(adir)
+            if problem:
+                UNSAFE_DIRS.append("languages/%s/%s: implementation directory %s" % (slug, algorithm, problem))
+                continue
+            problem = metadata_file_problem(adir, "meta.json")
+            if problem:
+                UNSAFE_DIRS.append("languages/%s/%s/meta.json: %s" % (slug, algorithm, problem))
                 continue
             with open(os.path.join(adir, "meta.json"), encoding="utf-8") as fh:
                 meta = json.load(fh)
@@ -354,12 +437,13 @@ def cmd_readme(_args):
 
 def cmd_check(_args):
     errors = []
-    langs = load_languages()
     impls = load_implementations()
+    langs = [i for i in impls if i["algorithm"] == BASELINE]
+    errors.extend(UNSAFE_DIRS)
     ALGO_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
     for slug in sorted(os.listdir(LANG_DIR)):
         path = os.path.join(LANG_DIR, slug)
-        if not os.path.isdir(path):
+        if not os.path.isdir(path) or dir_problem(path):
             continue
         entries = set(os.listdir(path))
         if LANGUAGE_FILE not in entries:
@@ -397,11 +481,18 @@ def cmd_check(_args):
         where = "languages/%s" % l["id"]
         if "files" not in l:
             errors.append("%s: missing 'files'" % where)
+        problem = implementation_dir_problem(l)
+        if problem:
+            errors.append("%s: implementation directory %s" % (where, problem))
+            continue
         for f in l.get("files", []):
-            if not os.path.isfile(os.path.join(l["dir"], f)):
+            _, reason = contained_file(l["dir"], f)
+            if reason == "not found":
                 errors.append("%s: file '%s' not found" % (where, f))
+            elif reason:
+                errors.append("%s: files entry %r %s" % (where, f, reason))
         present = set(os.listdir(l["dir"])) - {"meta.json"}
-        extra = present - set(l.get("files", []))
+        extra = present - {f for f in l.get("files", []) if isinstance(f, str)}
         if extra:
             errors.append("%s: files not listed in meta.json: %s" % (where, sorted(extra)))
         test = l.get("test")
@@ -581,6 +672,7 @@ def verify_algorithm(algo, returncode, stdout, stderr):
         stdout[:500].decode("utf-8", "replace"), (stderr or b"")[-1000:].decode("utf-8", "replace"))
 
 
+INVALID = "invalid implementation: "  # metadata the test refuses to run; retrying cannot help
 INFRA = "infrastructure: "  # prefix of a failure that says nothing about the program's correctness
 INFRA_MARKERS = ("toomanyrequests", "unable to find image", "pull access denied", "error pulling image",
                  "error response from daemon", "cannot connect to the docker daemon", "tls handshake timeout",
@@ -601,14 +693,25 @@ def run_once(l, test, args):
             l["id"], l["algorithm"])
     if algo:
         algo = dict(algo, id=l["algorithm"])  # the file name is the id; a wrong or missing "id" is `check`'s to report
+    problem = implementation_dir_problem(l)
+    if problem:
+        return False, "%simplementation directory of %s %s" % (INVALID, l["id"], problem)
+    sources = []  # (real path, name the program sees in the test directory)
+    for f in l["files"]:  # defense in depth: `check` rejects these too, but `test` can run without it
+        path, reason = contained_file(l["dir"], f)
+        if reason:
+            return False, "%sfiles entry %r of %s %s" % (INVALID, f, l["id"], reason)
+        sources.append((path, os.path.basename(f)))
     tmp = tempfile.mkdtemp(prefix="hello-%s-%s-" % (l["slug"], l["algorithm"]))
     env = dict(os.environ, HELLO_ROOT=ROOT)
     if algo:
         # Same variable names as the catalog contract (tools-benchmark spec 010, runner environment).
         env.update(BENCH_ALGORITHM=algo["id"], BENCH_N=str(algo["check"]))
     try:
-        for f in l["files"]:
-            shutil.copy(os.path.join(l["dir"], f), tmp)
+        for path, name in sources:
+            # Read through the validated real path, but keep the entry's own name: a symlink main.c -> impl.c
+            # must still appear as main.c, which is what the test command refers to.
+            shutil.copy(path, os.path.join(tmp, name))
         if test["group"] == "docker":
             # Containers may run as a non-root user: make the work dir readable and writable.
             os.chmod(tmp, 0o777)
@@ -659,6 +762,8 @@ def retryable(l, out):
     Algorithms: only docker/registry failures and timeouts. Other languages (Hello World): transient
     download failures are common, so everything except a timeout.
     """
+    if out.startswith(INVALID):
+        return False
     timeout = out.startswith("timeout after")
     if l["algorithm"] != BASELINE:
         return timeout or out.startswith(INFRA)
@@ -667,6 +772,7 @@ def retryable(l, out):
 
 def cmd_test(args):
     langs = [l for l in load_implementations() if l.get("test")]
+    unsafe = list(UNSAFE_DIRS)
     if args.changed_since:
         scope = changed_scope(args.changed_since)
         if scope is not None:
@@ -683,6 +789,10 @@ def cmd_test(args):
         index, total = (int(n) for n in args.shard.split("/"))
         langs = [l for i, l in enumerate(langs) if i % total == index - 1]
     passed, failed, skipped, retried = [], [], [], []
+    for message in unsafe:  # never run, and never silently skipped: `check` reports the same error
+        where = message.split(":", 1)[0]
+        failed.append(({"id": where[len("languages/"):]}, message))
+        print("FAIL %s" % message, flush=True)
     for l in langs:
         test = l["test"]
         if test["group"] == "docker":
