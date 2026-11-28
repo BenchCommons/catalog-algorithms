@@ -19,6 +19,7 @@ Cobertura real verificada em `languages/` (452 linguagens, 377 com teste) e cust
 1. Implementações escritas à mão, seguindo a definição do Benchmarks Game, em `languages/{c,javascript,python}/{n-body,fannkuch-redux,spectral-norm}/`. Sem bibliotecas além da padrão (`math`, `stdio`).
 2. C compilado com `gcc -O2 -ffp-contract=off`, para que contração de multiplicação e soma (FMA) não mude os bits do resultado em outras arquiteturas.
 3. Cada `meta.json` usa `group: docker`, imagem fixada e `$BENCH_N`.
+   O `fannkuch-redux` em C aceita só `1 <= n <= 12`, o maior tamanho registrado em `algorithms/fannkuch-redux.json`. Texto, `n <= 0`, valores acima de 12 ou enormes saem com código 2 e uma mensagem de uso, antes de qualquer acesso a array. O contador de permutações é `long`, e os testes em `tests/test_c_programs.py` usam AddressSanitizer e UBSan quando o compilador os tem. O caso `n = 12` (cerca de um minuto) roda só com `BENCH_SLOW_TESTS=1`. Ampliar o limite exige registrar o novo tamanho e o checksum antes.
 4. Definições em `algorithms/` com checksums de todos os tamanhos da spec 010 (R3). Saídas do tamanho `check` coincidem com os arquivos publicados; as dos demais tamanhos foram produzidas por C e JavaScript (e Python nos pequenos) com SHA-256 idêntico.
 
 ## Resultado
