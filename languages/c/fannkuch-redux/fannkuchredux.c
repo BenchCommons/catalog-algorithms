@@ -22,7 +22,9 @@ static int parse_n(const char *s) {
 int main(int argc, char **argv) {
   int n = argc == 2 ? parse_n(argv[1]) : -1;
   if (n < 0) {
-    fprintf(stderr, "usage: %s N, where N is an integer from 1 to %d\n", argv[0], MAX_N);
+    /* argv may be empty (argc == 0, argv[0] == NULL) when started through execve */
+    const char *prog = argc > 0 && argv[0] != NULL ? argv[0] : "fannkuchredux";
+    fprintf(stderr, "usage: %s N, where N is an integer from 1 to %d\n", prog, MAX_N);
     return 2;
   }
   int perm1[MAX_N], perm[MAX_N], count[MAX_N];

@@ -73,6 +73,23 @@ class FannkuchLimits(unittest.TestCase):
                 self.assertEqual(r.returncode, 2)
                 self.assertEqual(r.stdout, b"")
 
+    def test_empty_argv_is_rejected_without_a_null_program_name(self):
+        # execve may start a program with argc == 0 and argv[0] == NULL; printing it with %s is undefined.
+        launcher_src = os.path.join(self.tmp, "launch.c")
+        with open(launcher_src, "w") as fh:
+            fh.write("#include <unistd.h>\nint main(int c, char **v) { (void)c; char *e[] = {NULL};"
+                     " execv(v[1], e); return 127; }\n")
+        launcher = os.path.join(self.tmp, "launch")
+        built = subprocess.run([CC, "-o", launcher, launcher_src], capture_output=True)
+        if built.returncode:
+            self.skipTest("cannot build the launcher")
+        r = run(launcher, self.binary, timeout=5)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(r.stdout, b"")
+        self.assertTrue(r.stderr.startswith(b"usage: fannkuchredux N"), r.stderr)
+        self.assertNotIn(b"(null)", r.stderr)
+        self.assertNotIn(b"Sanitizer", r.stderr)
+
     def test_small_boundaries(self):
         self.assertEqual(run(self.binary, "1").stdout, b"0\nPfannkuchen(1) = 0\n")
         self.assertEqual(run(self.binary, "2").stdout, b"-1\nPfannkuchen(2) = 1\n")
