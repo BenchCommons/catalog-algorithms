@@ -146,6 +146,63 @@ class FilesEntries(th.TreeCase):
         ok, msg = hello.run_once(impl, impl["test"], self.args())
         self.assertTrue(ok, msg)
 
+    def test_internal_symlink_keeps_its_logical_name_in_the_test_directory(self):
+        impl_dir = self.tree_with_files(["prog.txt"])
+        with open(os.path.join(impl_dir, "impl.txt"), "w") as fh:
+            fh.write("real")
+        os.symlink("impl.txt", os.path.join(impl_dir, "main.txt"))
+        os.remove(os.path.join(impl_dir, "prog.txt"))
+        meta = read_json(os.path.join(impl_dir, "meta.json"))
+        meta["files"] = ["main.txt"]
+        meta["test"]["run"] = "test -f main.txt && ! test -e impl.txt && cat main.txt && echo Hello World"
+        th.write_json(os.path.join(impl_dir, "meta.json"), meta)
+        impl = self.impls()["c/hello-world"]
+        ok, msg = hello.run_once(impl, impl["test"], self.args())
+        self.assertTrue(ok, msg)
+
+    def test_nested_entry_is_copied_by_its_base_name_as_before(self):
+        impl_dir = self.tree_with_files(["sub/b.txt"])
+        os.makedirs(os.path.join(impl_dir, "sub"))
+        with open(os.path.join(impl_dir, "sub", "b.txt"), "w") as fh:
+            fh.write("x")
+        os.remove(os.path.join(impl_dir, "prog.txt"))
+        meta = read_json(os.path.join(impl_dir, "meta.json"))
+        meta["test"]["run"] = "test -f b.txt && echo Hello World"
+        th.write_json(os.path.join(impl_dir, "meta.json"), meta)
+        impl = self.impls()["c/hello-world"]
+        ok, msg = hello.run_once(impl, impl["test"], self.args())
+        self.assertTrue(ok, msg)
+
+    def test_symlinked_implementation_directory_is_rejected_by_check_and_run_once(self):
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(elsewhere)
+        with open(os.path.join(elsewhere, "prog.txt"), "w") as fh:
+            fh.write("outside")
+        th.write_json(os.path.join(elsewhere, "meta.json"),
+                      {"files": ["prog.txt"], "test": {"group": "base", "run": "echo Hello World"}})
+        lang = os.path.join(self.tmp, "languages", "c")
+        os.makedirs(lang)
+        th.write_json(os.path.join(lang, "language.json"), {"name": "C", "section": "general"})
+        os.symlink(elsewhere, os.path.join(lang, "hello-world"))
+        impl = self.impls()["c/hello-world"]
+        ok, msg = hello.run_once(impl, impl["test"], self.args())
+        self.assertFalse(ok)
+        self.assertTrue(msg.startswith(hello.INVALID), msg)
+        self.assertIn("resolves outside languages/", msg)
+        rc, out = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertIn("languages/c/hello-world: implementation directory resolves outside languages/", out)
+
+    def test_symlinked_language_directory_is_rejected(self):
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(os.path.join(elsewhere, "hello-world"))
+        th.write_json(os.path.join(elsewhere, "language.json"), {"name": "C", "section": "general"})
+        th.write_json(os.path.join(elsewhere, "hello-world", "meta.json"), {"files": []})
+        os.makedirs(os.path.join(self.tmp, "languages"))
+        os.symlink(elsewhere, os.path.join(self.tmp, "languages", "c"))
+        impl = self.impls()["c/hello-world"]
+        self.assertEqual(hello.implementation_dir_problem(impl), "resolves outside languages/")
+
     def test_invalid_metadata_is_not_retried(self):
         self.tree_with_files(["../../../secret.txt"])
         with mock.patch.object(hello, "run_once", wraps=hello.run_once) as m, \

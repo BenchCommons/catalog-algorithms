@@ -113,6 +113,18 @@ def contained_file(base, name):
     return path, None
 
 
+def implementation_dir_problem(l):
+    """Why the implementation directory is not safe to read from, or None.
+
+    languages/<lang>/<key> may not be (or sit below) a symlink that leaves languages/.
+    """
+    root = os.path.realpath(LANG_DIR)
+    path = os.path.realpath(l["dir"])
+    if path == root or os.path.commonpath([root, path]) != root:
+        return "resolves outside languages/"
+    return None
+
+
 def load_implementations():
     """One entry per languages/<lang>/<algorithm>/, merging language.json with the algorithm's meta.json."""
     impls = []
@@ -418,6 +430,10 @@ def cmd_check(_args):
         where = "languages/%s" % l["id"]
         if "files" not in l:
             errors.append("%s: missing 'files'" % where)
+        problem = implementation_dir_problem(l)
+        if problem:
+            errors.append("%s: implementation directory %s" % (where, problem))
+            continue
         for f in l.get("files", []):
             _, reason = contained_file(l["dir"], f)
             if reason == "not found":
@@ -626,20 +642,25 @@ def run_once(l, test, args):
             l["id"], l["algorithm"])
     if algo:
         algo = dict(algo, id=l["algorithm"])  # the file name is the id; a wrong or missing "id" is `check`'s to report
-    sources = []
+    problem = implementation_dir_problem(l)
+    if problem:
+        return False, "%simplementation directory of %s %s" % (INVALID, l["id"], problem)
+    sources = []  # (real path, name the program sees in the test directory)
     for f in l["files"]:  # defense in depth: `check` rejects these too, but `test` can run without it
         path, reason = contained_file(l["dir"], f)
         if reason:
             return False, "%sfiles entry %r of %s %s" % (INVALID, f, l["id"], reason)
-        sources.append(path)
+        sources.append((path, os.path.basename(f)))
     tmp = tempfile.mkdtemp(prefix="hello-%s-%s-" % (l["slug"], l["algorithm"]))
     env = dict(os.environ, HELLO_ROOT=ROOT)
     if algo:
         # Same variable names as the catalog contract (tools-benchmark spec 010, runner environment).
         env.update(BENCH_ALGORITHM=algo["id"], BENCH_N=str(algo["check"]))
     try:
-        for path in sources:
-            shutil.copy(path, tmp)
+        for path, name in sources:
+            # Read through the validated real path, but keep the entry's own name: a symlink main.c -> impl.c
+            # must still appear as main.c, which is what the test command refers to.
+            shutil.copy(path, os.path.join(tmp, name))
         if test["group"] == "docker":
             # Containers may run as a non-root user: make the work dir readable and writable.
             os.chmod(tmp, 0o777)
