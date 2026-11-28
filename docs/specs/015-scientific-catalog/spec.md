@@ -26,7 +26,7 @@ A documentação (specs 010 e 011) descreve a intenção; esta tabela vem do có
 ### Contratos externos que limitam o desenho
 | Contrato | Dono | O que dita | Fonte |
 |---|---|---|---|
-| Catálogo: glob `languages/*/*`, id `<lang>.<algoritmo>`, `catalog.json`, índice, runner canônico, `BENCH_*` | tools-benchmark (spec 010, rascunho, PR #41) | `name` do manifesto é enumeração fechada (`ssg`, `algorithms`, `web-frameworks`); tipo de teste `algorithm` tem só `algorithm`, `n` e `dataset`; checksum esperado vem de "definição de algoritmo" sem nome de chave fixado | `schema/catalog.schema.json`, R-12 |
+| Catálogo: glob `languages/*/*`, id `<lang>.<algoritmo>`, `catalog.json`, índice, runner canônico, `BENCH_*` | tools-benchmark (spec 010, rascunho, tools-benchmark#41) | `name` do manifesto é enumeração fechada (`ssg`, `algorithms`, `web-frameworks`); tipo de teste `algorithm` tem só `algorithm`, `n` e `dataset`; checksum esperado vem de "definição de algoritmo" sem nome de chave fixado | `schema/catalog.schema.json`, R-12 |
 | Suítes por catálogo | tools-benchmark R-18 | células de `algorithm` são `{algorithm, n}`; não há seleção por problema ou método | spec 010 R-18 |
 | Entradas: id `<dataset>/<nome>`, amostras determinísticas, referência `{input, repo, release, size, sha256}` | tools-dataset (spec 001, issue #1 aberta) | o formato da referência é do tools-dataset; onde o catálogo a guarda é decisão do catálogo/contrato | spec 001 R7.1 |
 | Saída de medição: JSON versionado (`schemaVersion` 1.48), `labels` livres (`additionalProperties: string`) | perfratio (issue #240 aberta; v1.0.0 publicada) | rótulos `problem`, `method` cabem sem mudança no perfratio | `docs/schema/perfratio-export.schema.json`, `docs/CROSS_LANGUAGE.md` |

@@ -6,7 +6,7 @@ Cada etapa é independente, verificável e tem um PR próprio. Depois da etapa 0
 | Etapa | Entrega | Depende de | Verificação |
 |---|---|---|---|
 | 0 | Esta proposta: spec 015, ADR 0002, ROADMAP | — | links e estrutura (sem código) |
-| 1 | Matriz de compatibilidade com tools-benchmark (spec 010, PR #41), tools-dataset (spec 001) e perfratio (`CROSS_LANGUAGE.md`, schema de exportação); pedidos aos donos | 0; tools-benchmark#29 em revisão | documento aprovado pelos donos; issues dos pedidos abertas |
+| 1 | Matriz de compatibilidade com tools-benchmark (spec 010, tools-benchmark#41), tools-dataset (spec 001) e perfratio (`CROSS_LANGUAGE.md`, schema de exportação); pedidos aos donos | 0; tools-benchmark#29 em revisão | documento aprovado pelos donos; issues dos pedidos abertas |
 | 2 | `problems/` com `family.json`, `problem.json`, `<metodo>.json` só dos problemas **já implementados** (n-body, fannkuch-redux, spectral-norm) e o baseline; schemas; regras no `check` | 1; PR #16 mergeado; issues #25, #26, #27 | `check` valida o grafo; testes novos em `tests/`; README idêntico |
 | 3 | Campos `problem` e `method` em cada `meta.json` dos 9 programas e mapa legado; `check` exige consistência (R2) | 2 | `check` falha ao remover um campo ou apontar para método inexistente |
 | 4 | `git mv algorithms/<id>.json problems/<familia>/<problema>/problem.json` (e o reader aceita os dois caminhos durante a transição) | 3 | `git log --follow` nos arquivos movidos; `test` igual antes e depois |
