@@ -8,6 +8,7 @@ Usage:
   python3 scripts/hello.py apt-packages [--group G]
 """
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -153,14 +154,60 @@ def implementation_dir_problem(l):
     return dir_problem(l["dir"])
 
 
-# Directories and metadata files that load_implementations() refused to read, as "languages/<path>: <reason>".
-UNSAFE_DIRS = []
+# Directories and metadata files that load_implementations() could not or would not read, as
+# "languages/<path>: <reason>" messages. check, readme, test and apt-packages report them and fail.
+LOAD_ERRORS = []
+UNSAFE_DIRS = LOAD_ERRORS  # earlier name, same list
+
+
+def read_metadata(path):
+    """(object, None) for a JSON object file, or (None, reason). Never raises.
+
+    The reason names what is wrong in terms a contributor can act on: missing, dangling symlink, not a
+    regular file, unreadable, UTF-8 BOM, invalid UTF-8, empty, invalid JSON (with line and column), nested
+    too deeply, or a top level that is not an object.
+    """
+    if not os.path.lexists(path):
+        return None, "missing"
+    if os.path.islink(path) and not os.path.exists(path):
+        try:
+            os.stat(path)
+        except OSError as exc:
+            if getattr(exc, "errno", None) == errno.ELOOP:
+                return None, "is a symlink loop"
+        return None, "is a dangling symlink"
+    if not os.path.isfile(path):
+        return None, "is not a regular file"
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        return None, "cannot be read: %s" % (exc.strerror or exc)
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return None, "starts with a UTF-8 byte order mark; save it as UTF-8 without BOM"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return None, "is not valid UTF-8 (byte %d)" % exc.start
+    if not text.strip():
+        return None, "is empty"
+    try:
+        data = json.loads(text)
+    except RecursionError:
+        return None, "is nested too deeply to parse"
+    except json.JSONDecodeError as exc:
+        return None, "is not valid JSON: %s (line %d, column %d)" % (exc.msg, exc.lineno, exc.colno)
+    except ValueError as exc:  # for example an integer longer than the interpreter's digit limit
+        return None, "is not valid JSON: %s" % exc
+    if not isinstance(data, dict):
+        return None, "must contain a JSON object, not %s" % type(data).__name__
+    return data, None
 
 
 def load_implementations():
     """One entry per languages/<lang>/<algorithm>/, merging language.json with the algorithm's meta.json."""
     impls = []
-    del UNSAFE_DIRS[:]
+    del LOAD_ERRORS[:]
     for slug in sorted(os.listdir(LANG_DIR)):
         path = os.path.join(LANG_DIR, slug)
         if not os.path.isdir(path):
@@ -168,28 +215,33 @@ def load_implementations():
         # Check containment before opening anything: metadata outside languages/ is never read.
         problem = dir_problem(path)
         if problem:
-            UNSAFE_DIRS.append("languages/%s: language directory %s" % (slug, problem))
+            LOAD_ERRORS.append("languages/%s: language directory %s" % (slug, problem))
             continue
         problem = metadata_file_problem(path, LANGUAGE_FILE)
         if problem:
-            UNSAFE_DIRS.append("languages/%s/%s: %s" % (slug, LANGUAGE_FILE, problem))
+            LOAD_ERRORS.append("languages/%s/%s: %s" % (slug, LANGUAGE_FILE, problem))
             continue
-        with open(os.path.join(path, LANGUAGE_FILE), encoding="utf-8") as fh:
-            language = json.load(fh)
+        language, problem = read_metadata(os.path.join(path, LANGUAGE_FILE))
+        if problem:
+            LOAD_ERRORS.append("languages/%s/%s: %s; the language and its implementations were not loaded"
+                               % (slug, LANGUAGE_FILE, problem))
+            continue
         for algorithm in sorted(os.listdir(path)):
             adir = os.path.join(path, algorithm)
             if not os.path.isdir(adir):
                 continue
             problem = dir_problem(adir)
             if problem:
-                UNSAFE_DIRS.append("languages/%s/%s: implementation directory %s" % (slug, algorithm, problem))
+                LOAD_ERRORS.append("languages/%s/%s: implementation directory %s" % (slug, algorithm, problem))
                 continue
             problem = metadata_file_problem(adir, "meta.json")
             if problem:
-                UNSAFE_DIRS.append("languages/%s/%s/meta.json: %s" % (slug, algorithm, problem))
+                LOAD_ERRORS.append("languages/%s/%s/meta.json: %s" % (slug, algorithm, problem))
                 continue
-            with open(os.path.join(adir, "meta.json"), encoding="utf-8") as fh:
-                meta = json.load(fh)
+            meta, problem = read_metadata(os.path.join(adir, "meta.json"))
+            if problem:
+                LOAD_ERRORS.append("languages/%s/%s/meta.json: %s" % (slug, algorithm, problem))
+                continue
             impl = dict(language)
             impl.update(meta)
             impl.update(slug=slug, algorithm=algorithm, id="%s/%s" % (slug, algorithm), dir=adir)
@@ -429,9 +481,21 @@ def anchor(title):
     return a.replace(" ", "-")
 
 
+def report_load_errors():
+    """Print the metadata load errors on stderr; True when there were any."""
+    for message in LOAD_ERRORS:
+        print("ERROR %s" % message, file=sys.stderr)
+    return bool(LOAD_ERRORS)
+
+
 def cmd_readme(_args):
+    impls = load_implementations()
+    if report_load_errors():
+        print("README.md not regenerated: fix the metadata above first", file=sys.stderr)
+        return 1
+    text = render_readme([i for i in impls if i["algorithm"] == BASELINE], impls, load_algorithms())
     with open(README, "w", encoding="utf-8") as fh:
-        fh.write(render_readme(load_languages(), load_implementations(), load_algorithms()))
+        fh.write(text)
     print("README.md regenerated")
 
 
@@ -439,15 +503,14 @@ def cmd_check(_args):
     errors = []
     impls = load_implementations()
     langs = [i for i in impls if i["algorithm"] == BASELINE]
-    errors.extend(UNSAFE_DIRS)
+    errors.extend(LOAD_ERRORS)
     ALGO_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
     for slug in sorted(os.listdir(LANG_DIR)):
         path = os.path.join(LANG_DIR, slug)
         if not os.path.isdir(path) or dir_problem(path):
             continue
         entries = set(os.listdir(path))
-        if LANGUAGE_FILE not in entries:
-            errors.append("languages/%s: missing %s" % (slug, LANGUAGE_FILE))
+        # a missing or unreadable language.json is already in LOAD_ERRORS, with the reason
         if BASELINE not in entries:
             errors.append("languages/%s: missing the %s baseline" % (slug, BASELINE))
         stray = sorted(e for e in entries - {LANGUAGE_FILE} if not os.path.isdir(os.path.join(path, e)))
@@ -527,9 +590,10 @@ def cmd_check(_args):
     stray = [f for f in os.listdir(ROOT) if f.lower().startswith("helloworld")]
     if stray:
         errors.append("Hello World files outside languages/: %s" % stray)
-    with open(README, encoding="utf-8") as fh:
-        if fh.read() != render_readme(langs, impls, load_algorithms()):
-            errors.append("README.md is out of date: run `python3 scripts/hello.py readme`")
+    if not LOAD_ERRORS:  # with metadata missing, any README comparison would only add noise
+        with open(README, encoding="utf-8") as fh:
+            if fh.read() != render_readme(langs, impls, load_algorithms()):
+                errors.append("README.md is out of date: run `python3 scripts/hello.py readme`")
     for e in errors:
         print("ERROR", e)
     print("%d languages, %d with tests, %d errors" % (len(langs), sum(1 for l in langs if l.get("test")), len(errors)))
@@ -772,7 +836,7 @@ def retryable(l, out):
 
 def cmd_test(args):
     langs = [l for l in load_implementations() if l.get("test")]
-    unsafe = list(UNSAFE_DIRS)
+    unsafe = list(LOAD_ERRORS)
     if args.changed_since:
         scope = changed_scope(args.changed_since)
         if scope is not None:
@@ -843,7 +907,10 @@ def cmd_test(args):
 def cmd_apt(args):
     pkgs = set()
     scope = changed_scope(args.changed_since) if args.changed_since else None
-    for l in load_implementations():
+    impls = load_implementations()
+    if report_load_errors():
+        return 1
+    for l in impls:
         if not selected(l, scope):
             continue
         t = l.get("test")
