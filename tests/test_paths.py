@@ -93,7 +93,7 @@ class FilesEntries(th.TreeCase):
         return rc, buf.getvalue()
 
     def test_check_reports_each_escape_without_a_traceback(self):
-        impl_dir = self.tree_with_files(["prog.txt", "/etc/passwd", "../../../secret.txt", 7])
+        impl_dir = self.tree_with_files(["prog.txt", "/etc/passwd", "../../../secret.txt"])
         os.symlink(os.path.join(self.tmp, "secret.txt"), os.path.join(impl_dir, "link.txt"))
         hello_files = read_json(os.path.join(impl_dir, "meta.json"))
         hello_files["files"].append("link.txt")
@@ -102,7 +102,6 @@ class FilesEntries(th.TreeCase):
         self.assertEqual(rc, 1)
         self.assertIn("files entry '/etc/passwd' must be a relative path", out)
         self.assertIn("files entry '../../../secret.txt' must not contain '..'", out)
-        self.assertIn("files entry 7 must be a non-empty string", out)
         self.assertIn("files entry 'link.txt' resolves outside the implementation directory", out)
 
     def test_check_still_reports_missing_files_as_before(self):

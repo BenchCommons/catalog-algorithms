@@ -657,8 +657,9 @@ class CheckAlgorithms(TreeCase):
                 self.assertEqual(self.errors(algos, impls), [])
 
     def test_bench_n_must_be_a_whole_name_outside_comments(self):
+        # an empty run is now a type error reported by the loader (issue #26), not a BENCH_N error
         for run in ("./prog 1000", "./prog $BENCH_NN", "./prog $MY_BENCH_N", "./prog 1000 # $BENCH_N",
-                    "# $BENCH_N\n./prog 1000", ""):
+                    "# $BENCH_N\n./prog 1000"):
             with self.subTest(run=run):
                 algos, impls = self.good()
                 impls["c/algo"] = meta(run=run)

@@ -204,6 +204,111 @@ def read_metadata(path):
     return data, None
 
 
+def _kind(value):
+    return "null" if value is None else type(value).__name__
+
+
+def _describe(value, list_expected):
+    """What a wrong value is, precise enough to find it: where a list is expected, the first bad item."""
+    if isinstance(value, list) and list_expected:
+        if not value:
+            return "an empty list"
+        for i, item in enumerate(value):
+            if not isinstance(item, str):
+                return "a list with %s at index %d" % (_kind(item), i)
+            if not item.strip():
+                return "a list with an empty string at index %d" % i
+    if isinstance(value, list) and not value:
+        return "an empty list"
+    if isinstance(value, str) and not value.strip():
+        return "an empty string"
+    return _kind(value)
+
+
+def _string(value):
+    return isinstance(value, str) and value.strip() != ""
+
+
+def _integer(value, minimum=None):
+    return isinstance(value, int) and not isinstance(value, bool) and (minimum is None or value >= minimum)
+
+
+def _strings(value):
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+# Field types checked before any field is used (issue #26): (field, required, test, expected description).
+# Value rules (known section, known test group, pinned image, ...) stay in `check`.
+LANGUAGE_FIELDS = [
+    ("name", True, _string, "a non-empty string"),
+    ("section", False, _string, "a non-empty string"),
+    ("tiobe", False, lambda v: isinstance(v, dict), "an object"),
+    ("year", False, _integer, "an integer"),
+    ("notes", False, lambda v: isinstance(v, str), "a string"),
+    ("brazilian_notes", False, lambda v: isinstance(v, str), "a string"),
+    ("tags", False, _strings, "a list of strings"),
+]
+TIOBE_FIELDS = [
+    ("rank", False, lambda v: _integer(v, 1), "a positive integer"),
+    ("group", False, _string, "a non-empty string"),
+    ("as", False, _string, "a non-empty string"),
+]
+META_FIELDS = [
+    ("files", True, lambda v: _strings(v) and len(v) > 0, "a non-empty list of strings"),
+    ("test", False, lambda v: isinstance(v, dict), "an object"),
+]
+TEST_FIELDS = [
+    ("group", True, _string, "a non-empty string"),
+    ("run", True, _string, "a non-empty string"),
+    ("image", False, _string, "a non-empty string"),
+    ("platform", False, _string, "a non-empty string"),
+    ("shell", False, _string, "a non-empty string"),
+    ("kind", False, _string, "a non-empty string"),
+    ("apt", False, _strings, "a list of strings"),
+    ("needs", False, lambda v: _strings(v) and all(x.strip() for x in v), "a list of non-empty strings"),
+    ("docker_args", False, _strings, "a list of strings"),
+    ("timeout", False, lambda v: _integer(v, 1), "a positive integer (seconds)"),
+    ("allow_nonzero", False, lambda v: isinstance(v, bool), "true or false"),
+]
+
+
+def field_type_problems(data, fields, prefix="", closed=False):
+    """One message per field of `data` whose type is wrong or that is required and missing.
+
+    With closed=True a key that is not in `fields` is an error too: language.json and meta.json are merged
+    into one entry, so an unexpected key in one file could override a validated field of the other.
+    """
+    problems = []
+    if closed:
+        known = {f[0] for f in fields}
+        for key in sorted(k for k in data if k not in known):
+            problems.append("field '%s%s' is not allowed here (allowed: %s)" % (prefix, key, ", ".join(sorted(known))))
+    for key, required, ok, expected in fields:
+        if key not in data:
+            if required:
+                problems.append("field '%s%s' is required (%s)" % (prefix, key, expected))
+        elif not ok(data[key]):
+            problems.append("field '%s%s' must be %s, not %s" % (prefix, key, expected, _describe(data[key], "list" in expected)))
+    return problems
+
+
+def language_type_problems(language):
+    problems = field_type_problems(language, LANGUAGE_FIELDS, closed=True)
+    if isinstance(language.get("tiobe"), dict):
+        problems += field_type_problems(language["tiobe"], TIOBE_FIELDS, "tiobe.")
+    return problems
+
+
+def meta_type_problems(meta):
+    problems = field_type_problems(meta, META_FIELDS, closed=True)
+    test = meta.get("test")
+    if isinstance(test, dict):
+        problems += field_type_problems(test, TEST_FIELDS, "test.")
+        if test.get("group") == "docker" and "image" not in test:
+            problems.append("field 'test.image' is required for the docker group (a non-empty string)")
+    return problems
+
+
 def load_implementations():
     """One entry per languages/<lang>/<algorithm>/, merging language.json with the algorithm's meta.json."""
     impls = []
@@ -226,6 +331,11 @@ def load_implementations():
             LOAD_ERRORS.append("languages/%s/%s: %s; the language and its implementations were not loaded"
                                % (slug, LANGUAGE_FILE, problem))
             continue
+        problems = language_type_problems(language)
+        if problems:
+            LOAD_ERRORS.extend("languages/%s/%s: %s; the language and its implementations were not loaded"
+                               % (slug, LANGUAGE_FILE, p) for p in problems)
+            continue
         for algorithm in sorted(os.listdir(path)):
             adir = os.path.join(path, algorithm)
             if not os.path.isdir(adir):
@@ -242,6 +352,11 @@ def load_implementations():
             if problem:
                 LOAD_ERRORS.append("languages/%s/%s/meta.json: %s" % (slug, algorithm, problem))
                 continue
+            problems = meta_type_problems(meta)
+            if problems:
+                LOAD_ERRORS.extend("languages/%s/%s/meta.json: %s" % (slug, algorithm, p) for p in problems)
+                continue
+            # Both key sets are closed (spec 011 R1, R2) and disjoint, so neither file can override the other.
             impl = dict(language)
             impl.update(meta)
             impl.update(slug=slug, algorithm=algorithm, id="%s/%s" % (slug, algorithm), dir=adir)
