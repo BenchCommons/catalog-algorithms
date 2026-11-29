@@ -272,9 +272,17 @@ TEST_FIELDS = [
 ]
 
 
-def field_type_problems(data, fields, prefix=""):
-    """One message per field of `data` whose type is wrong or that is required and missing."""
+def field_type_problems(data, fields, prefix="", closed=False):
+    """One message per field of `data` whose type is wrong or that is required and missing.
+
+    With closed=True a key that is not in `fields` is an error too: language.json and meta.json are merged
+    into one entry, so an unexpected key in one file could override a validated field of the other.
+    """
     problems = []
+    if closed:
+        known = {f[0] for f in fields}
+        for key in sorted(k for k in data if k not in known):
+            problems.append("field '%s%s' is not allowed here (allowed: %s)" % (prefix, key, ", ".join(sorted(known))))
     for key, required, ok, expected in fields:
         if key not in data:
             if required:
@@ -285,14 +293,14 @@ def field_type_problems(data, fields, prefix=""):
 
 
 def language_type_problems(language):
-    problems = field_type_problems(language, LANGUAGE_FIELDS)
+    problems = field_type_problems(language, LANGUAGE_FIELDS, closed=True)
     if isinstance(language.get("tiobe"), dict):
         problems += field_type_problems(language["tiobe"], TIOBE_FIELDS, "tiobe.")
     return problems
 
 
 def meta_type_problems(meta):
-    problems = field_type_problems(meta, META_FIELDS)
+    problems = field_type_problems(meta, META_FIELDS, closed=True)
     test = meta.get("test")
     if isinstance(test, dict):
         problems += field_type_problems(test, TEST_FIELDS, "test.")
@@ -348,6 +356,7 @@ def load_implementations():
             if problems:
                 LOAD_ERRORS.extend("languages/%s/%s/meta.json: %s" % (slug, algorithm, p) for p in problems)
                 continue
+            # Both key sets are closed (spec 011 R1, R2) and disjoint, so neither file can override the other.
             impl = dict(language)
             impl.update(meta)
             impl.update(slug=slug, algorithm=algorithm, id="%s/%s" % (slug, algorithm), dir=adir)

@@ -71,7 +71,9 @@ def apply(data, path, value):
         node[key] = value
 
 
-class FieldTypes(th.TreeCase):
+class MetadataCase(th.TreeCase):
+    """Two languages, c and d, each with a hello-world; helpers to rewrite c's metadata and run commands."""
+
     def setUp(self):
         super().setUp()
         th.make_tree(self.tmp, None, {"c/hello-world": th.meta(run="echo Hello World"),
@@ -107,6 +109,8 @@ class FieldTypes(th.TreeCase):
             results.append((name, rc, out.getvalue()))
         return results
 
+
+class FieldTypes(MetadataCase):
     def test_valid_fields_load(self):
         th.write_json(self.lang_file, self.language())
         th.write_json(self.meta_file, self.meta())
@@ -168,6 +172,54 @@ class FieldTypes(th.TreeCase):
         self.assertEqual(hello.LOAD_ERRORS, [])
         check = [r for r in self.run_commands() if r[0] == "check"][0]
         self.assertIn("test.group must be one of", check[2])
+
+
+class NoOverrides(MetadataCase):
+    """language.json and meta.json are merged into one entry; neither may override the other (#45 review)."""
+
+    def assert_rejected(self, path, where, extra, words):
+        base = self.meta() if path == self.meta_file else self.language()
+        base.update(extra)
+        th.write_json(path, base)
+        impls = self.impls()
+        self.assertNotIn("c/hello-world", impls)
+        self.assertTrue(any(e.startswith(where + ": ") and words in e for e in hello.LOAD_ERRORS),
+                        hello.LOAD_ERRORS)
+        for name, rc, out in self.run_commands():
+            self.assertEqual(rc, 1, (name, out))
+            self.assertIn(words, out, name)
+            self.assertNotIn("Traceback", out, name)
+        with open(hello.README) as fh:
+            self.assertEqual(fh.read(), "previous README")
+
+    def test_meta_json_cannot_override_language_fields(self):
+        th.write_json(self.lang_file, self.language())
+        for extra in ({"name": 5}, {"name": "Other"}, {"tiobe": "x"}, {"tiobe": {"rank": 1}}, {"section": "esoteric"},
+                      {"notes": "x"}, {"tags": ["brazilian"]}):
+            key = next(iter(extra))
+            with self.subTest(extra=extra):
+                self.assert_rejected(self.meta_file, "languages/c/hello-world/meta.json", extra,
+                                     "field '%s' is not allowed here (allowed: files, test)" % key)
+
+    def test_language_json_cannot_supply_implementation_fields(self):
+        th.write_json(self.meta_file, self.meta())
+        for extra in ({"files": ["prog.txt"]}, {"test": {"group": "base", "run": "true"}}, {"slug": "x"}):
+            key = next(iter(extra))
+            with self.subTest(extra=extra):
+                self.assert_rejected(self.lang_file, "languages/c/language.json", extra,
+                                     "field '%s' is not allowed here" % key)
+
+    def test_unknown_meta_key_is_reported_with_the_allowed_keys(self):
+        th.write_json(self.lang_file, self.language())
+        data = self.meta()
+        data["fils"] = ["typo"]
+        th.write_json(self.meta_file, data)
+        self.impls()
+        self.assertEqual(hello.LOAD_ERRORS, [
+            "languages/c/hello-world/meta.json: field 'fils' is not allowed here (allowed: files, test)"])
+
+    def test_language_and_meta_fields_are_disjoint(self):
+        self.assertFalse({f[0] for f in hello.LANGUAGE_FIELDS} & {f[0] for f in hello.META_FIELDS})
 
 
 class RealCatalog(unittest.TestCase):
